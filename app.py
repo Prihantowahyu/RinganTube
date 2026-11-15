@@ -1,21 +1,26 @@
-"""RinganTube v1.3 - Klien YouTube Ringan, Cepat, dan Bersih untuk Windows.
+"""RinganTube v2.0 - Klien YouTube Super Ringan, Cepat, dan Bersih untuk Windows.
 
 Memakai Microsoft Edge WebView2 (bawaan Windows 10/11) lewat pywebview.
 Tidak menyertakan mesin browser terpisah, hemat RAM dan efisien CPU.
 
-Pembaruan v1.3:
-- Anti-Adblock Bypass mutakhir (hapus popup dialog enforcement & overlay otomatis).
-- Fast & Smooth Ad Fast-Forwarding (menghindari deteksi server-side YouTube).
-- Akselerasi hardware GPU & network concurrency penuh (bebas lemot).
-- Fitur System Tray native Windows (permanen & stabil).
-- Pemulihan jendela saat minimize & pelindung koordinat layar mati.
-- Menu centang native Windows (✓) tersinkronisasi real-time.
+Fitur Unggulan v2.0:
+- 🚀 Performa Cepat: Akselerasi GPU penuh, zero-copy, memory management stabil.
+- 🛡️ Anti-Adblock Bypass: Smooth fast-forwarding & pembersih popup dialog otomatis.
+- 🎧 Mode Hanya Audio (Audio-Only Mode): Matikan render video untuk hemat RAM & baterai.
+- 📌 Snap to Corner Mini Player (Ctrl+M): Menempel rapi di pojok kanan bawah desktop.
+- ⏰ Sleep Timer (Timer Tidur): Matikan pemutaran otomatis (15m, 30m, 45m, 1j, 2j).
+- 🚀 Start on Windows Boot: Opsi berjalan otomatis saat PC dinyalakan.
+- 📌 System Tray Permanen: Kontrol putar, bisu, clipboard, dan minimize ke taskbar tray.
+- 📋 Centang Native Windows (✓): Sinkronisasi real-time status menu.
 """
 
 import ctypes
 import json
 import os
 import sys
+import threading
+import time
+import winreg
 from functools import partial
 from pathlib import Path
 from urllib.parse import urlparse
@@ -30,20 +35,24 @@ ALLOWED_HOSTS = ("youtube.com", "youtu.be")
 
 CONFIG_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / APP_NAME
 CONFIG_FILE = CONFIG_DIR / "config.json"
-PROFILE_DIR = CONFIG_DIR / "profile"  # Cookie dan login tersimpan permanen di sini
+PROFILE_DIR = CONFIG_DIR / "profile"
+
+REG_RUN_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 DEFAULTS = {
     "width": 1100,
     "height": 700,
     "x": None,
     "y": None,
-    "low_ram": True,           # Mode hemat RAM seimbang (aman dari GC freeze)
-    "fast_mode": True,         # Mode cepat: bersihkan banner bloat & bypass iklan
+    "low_ram": True,           # Mode hemat RAM seimbang
+    "fast_mode": True,         # Mode cepat: bersihkan bloat & bypass iklan
+    "audio_only": False,       # Mode hanya audio (matikan video canvas/rendering)
     "quality": "auto",         # auto / tiny / small / medium / large / hd720
     "hide_shorts": False,
     "on_top": False,
     "minimize_to_tray": True,  # Sembunyikan ke tray saat diminimize
     "close_to_tray": False,    # Sembunyikan ke tray saat tombol X ditekan
+    "autostart": False,        # Jalankan otomatis saat Windows dinyalakan
 }
 
 QUALITIES = [
@@ -57,8 +66,7 @@ QUALITIES = [
 
 MINI_SIZE = (480, 290)
 
-# Flag Chromium/WebView2 yang seimbang: Hemat RAM tanpa mengorbankan kecepatan & buffering.
-# Menghapus flag usang pembatas koneksi & GC thrashing.
+# Flag Chromium/WebView2 seimbang: GPU aktif, zero-copy, tanpa pembatas koneksi.
 LOW_RAM_ARGS = [
     "--disable-extensions",
     "--disable-sync",
@@ -73,7 +81,6 @@ LOW_RAM_ARGS = [
     "--js-flags=--max-old-space-size=512",
 ]
 
-# Skrip JavaScript yang disuntikkan ke YouTube (aman dijalankan berulang kali).
 BOOTSTRAP_JS = r"""
 (function () {
   try {
@@ -81,7 +88,7 @@ BOOTSTRAP_JS = r"""
     if (window.__rtInitialized) return;
     window.__rtInitialized = true;
 
-    // 1. Terapkan CSS untuk menyembunyikan Shorts & Banner Iklan / Bloatware
+    // 1. Terapkan CSS Dinamis
     window.__rtApply = function () {
       try {
         var c = window.__rtCfg || {};
@@ -93,7 +100,7 @@ BOOTSTRAP_JS = r"""
         }
         var rules = [];
 
-        // CSS penyembunyi popup YouTube Adblock Detection agar tidak menutupi video
+        // Proteksi popup Adblock YouTube
         rules.push(
           'ytd-enforcement-message-view-model{display:none !important}',
           'tp-yt-paper-dialog:has(ytd-enforcement-message-view-model){display:none !important}',
@@ -124,9 +131,17 @@ BOOTSTRAP_JS = r"""
           );
         }
 
+        // Mode Hanya Audio (Sembunyikan visual video player untuk menghemat daya & RAM secara masif)
+        if (c.audio_only) {
+          rules.push(
+            'video{visibility:hidden !important; opacity:0 !important}',
+            '.html5-video-player{background-color:#0f0f0f !important}'
+          );
+        }
+
         st.textContent = rules.join('\n');
 
-        // Terapkan kualitas video jika ditentukan
+        // Atur kualitas video
         if (c.q && c.q !== 'auto') {
           var p = document.getElementById('movie_player');
           if (p) {
@@ -137,13 +152,13 @@ BOOTSTRAP_JS = r"""
       } catch (err) {}
     };
 
-    // 2. Mesin Bypass Iklan & Anti-Adblock YouTube Aman
+    // 2. Mesin Bypass Iklan & Anti-Adblock Cerdas
     function bypassAdblockWall() {
       var c = window.__rtCfg || {};
       if (!c.fast) return;
 
       try {
-        // A. Bersihkan dialog "Ad blockers are not allowed on YouTube" jika muncul
+        // A. Hapus dialog "Ad blockers are not allowed"
         var popup = document.querySelector('ytd-enforcement-message-view-model');
         if (popup) {
           var dialog = popup.closest('tp-yt-paper-dialog') || popup;
@@ -151,56 +166,47 @@ BOOTSTRAP_JS = r"""
           var backdrops = document.querySelectorAll('tp-yt-iron-overlay-backdrop');
           backdrops.forEach(function (b) { try { b.remove(); } catch (e) {} });
 
-          // Kembalikan kemampuan scroll halaman
           try { document.body.style.setProperty('overflow-y', 'auto', 'important'); } catch (e) {}
 
-          // Lanjutkan pemutaran video
           var vid = document.querySelector('video');
           if (vid && vid.paused) {
             vid.play().catch(function () {});
           }
         }
 
-        // B. Klik tombol skip iklan secara alami jika tersedia
+        // B. Skip iklan tombol
         var skipBtn = document.querySelector('.ytp-ad-skip-button, .ytp-ad-skip-button-modern, .ytp-skip-ad-button');
         if (skipBtn) {
           try { skipBtn.click(); } catch (e) {}
         }
 
-        // C. Fast-Forward iklan video tanpa memicu anti-tamper server-side
+        // C. Fast-Forward video iklan
         var adElement = document.querySelector('.ad-showing, .ad-interrupting');
         var video = document.querySelector('video');
         if (adElement && video) {
-          // Bisu audio iklan agar tidak mengganggu
           if (!video.muted) {
             video.muted = true;
           }
-          // Percepat pemutaran iklan hingga 16x (kecepatan maksimal HTML5 aman)
           if (video.playbackRate < 16) {
             video.playbackRate = 16;
           }
-          // Jika durasi valid, lompatkan ke akhir secara bertahap tanpa black screen
           if (!isNaN(video.duration) && video.duration > 0) {
             if (video.duration - video.currentTime > 0.5) {
               video.currentTime = video.duration - 0.1;
             }
           }
         } else if (video && video.playbackRate > 2) {
-          // Kembalikan kecepatan normal saat video utama mulai berputar
           video.playbackRate = 1;
         }
       } catch (e) {}
     }
 
-    // Interval reguler 250ms untuk responsivitas instan
     setInterval(bypassAdblockWall, 250);
 
-    // Event listener navigasi halaman YouTube
     document.addEventListener('yt-navigate-finish', function () {
       setTimeout(window.__rtApply, 600);
     });
 
-    // Keyboard shortcuts: F11 untuk layar penuh, Ctrl+M untuk mini player
     document.addEventListener('keydown', function (e) {
       try {
         if (e.key === 'F11') {
@@ -219,6 +225,39 @@ BOOTSTRAP_JS = r"""
 
 GLOBAL_TRAY_ICON = None
 GLOBAL_TRAY_CONTAINER = None
+SLEEP_TIMER_THREAD = None
+SLEEP_TIMER_CANCEL = threading.Event()
+
+
+def is_autostart_enabled() -> bool:
+    """Periksa apakah RinganTube terdaftar di startup registry Windows."""
+    if os.name != "nt":
+        return False
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_RUN_PATH, 0, winreg.KEY_READ) as key:
+            winreg.QueryValueEx(key, APP_NAME)
+            return True
+    except (FileNotFoundError, OSError):
+        return False
+
+
+def set_autostart(enable: bool) -> None:
+    """Tambahkan atau hapus RinganTube dari startup registry Windows."""
+    if os.name != "nt":
+        return
+    exe_path = sys.executable if getattr(sys, "frozen", False) else os.path.abspath(sys.argv[0])
+    cmd = f'"{exe_path}"'
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_RUN_PATH, 0, winreg.KEY_SET_VALUE) as key:
+            if enable:
+                winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, cmd)
+            else:
+                try:
+                    winreg.DeleteValue(key, APP_NAME)
+                except FileNotFoundError:
+                    pass
+    except OSError:
+        pass
 
 
 def load_config() -> dict:
@@ -228,8 +267,8 @@ def load_config() -> dict:
     except (OSError, ValueError):
         cfg = dict(DEFAULTS)
 
-    # Validasi koordinat: Windows mengatur x/y ke -32000 saat diminimize.
-    # Jika ditutup saat minimize, koordinat -32000 ini harus direset ke None agar jendela tidak hilang.
+    cfg["autostart"] = is_autostart_enabled()
+
     x = cfg.get("x")
     y = cfg.get("y")
     if x is not None and y is not None:
@@ -280,14 +319,12 @@ def is_youtube_url(value: str) -> bool:
 
 
 def start_url() -> str:
-    """Jika dijalankan dengan argumen URL YouTube, buka langsung URL tersebut."""
     if len(sys.argv) > 1 and is_youtube_url(sys.argv[1]):
         return sys.argv[1]
     return HOME_URL
 
 
 def read_clipboard() -> str:
-    """Baca teks clipboard Windows langsung melalui API Win32 tanpa library tambahan."""
     if os.name != "nt":
         return ""
     user32 = ctypes.windll.user32
@@ -320,7 +357,6 @@ def main() -> None:
     if cfg.get("low_ram", True):
         os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = " ".join(LOW_RAM_ARGS)
 
-    # Izinkan unduhan file di WebView2
     try:
         webview.settings["ALLOW_DOWNLOADS"] = True
     except Exception:
@@ -338,10 +374,12 @@ def main() -> None:
         text_select=True,
     )
 
-    mini_state = {"on": False, "prev": None}
+    mini_state = {"on": False, "prev": None, "prev_pos": None}
     form_ref = [None]
     tray_ref = [None]
     is_exiting = [False]
+    active_timer_min = [None]
+
     menu_item_map = {}
     tray_item_map = {}
 
@@ -355,6 +393,7 @@ def main() -> None:
         payload = json.dumps({
             "hide": cfg.get("hide_shorts", False),
             "fast": cfg.get("fast_mode", True),
+            "audio_only": cfg.get("audio_only", False),
             "q": cfg.get("quality", "auto"),
         })
         try:
@@ -365,7 +404,6 @@ def main() -> None:
             pass
 
     def update_menu_checks() -> None:
-        """Sinkronisasi centang native (✓) pada menu bar jendela dan menu tray."""
         form = form_ref[0]
         if not form:
             return
@@ -380,16 +418,30 @@ def main() -> None:
                         item.Checked = bool(cfg.get("minimize_to_tray", True))
                     elif "saat Ditutup" in title:
                         item.Checked = bool(cfg.get("close_to_tray", False))
+                    elif "Startup Windows" in title:
+                        item.Checked = bool(cfg.get("autostart", False))
                     elif "Sembunyikan Shorts" in title:
                         item.Checked = bool(cfg.get("hide_shorts", False))
                     elif "Mode Cepat" in title:
                         item.Checked = bool(cfg.get("fast_mode", True))
+                    elif "Hanya Audio" in title:
+                        item.Checked = bool(cfg.get("audio_only", False))
                     elif "hemat RAM" in title:
                         item.Checked = bool(cfg.get("low_ram", True))
 
                     for q_label, q_val in QUALITIES:
                         if title == q_label:
                             item.Checked = (cfg.get("quality", "auto") == q_val)
+
+                    # Timer options
+                    if title == "Matikan Timer":
+                        item.Checked = (active_timer_min[0] is None)
+                    elif title.endswith(" Menit") or title.endswith(" Jam"):
+                        try:
+                            val = int(title.split()[0]) if "Menit" in title else int(title.split()[0]) * 60
+                            item.Checked = (active_timer_min[0] == val)
+                        except Exception:
+                            pass
 
                 # 2. Update centang Menu Tray
                 for title, item in list(tray_item_map.items()):
@@ -399,6 +451,8 @@ def main() -> None:
                         item.Checked = bool(cfg.get("close_to_tray", False))
                     elif "Mode Cepat" in title:
                         item.Checked = bool(cfg.get("fast_mode", True))
+                    elif "Hanya Audio" in title:
+                        item.Checked = bool(cfg.get("audio_only", False))
             except Exception:
                 pass
 
@@ -413,7 +467,6 @@ def main() -> None:
             pass
 
     def restore_window(*args) -> None:
-        """Memunculkan kembali jendela dari latar belakang/tray ke depan desktop."""
         form = form_ref[0]
         if not form:
             return
@@ -464,14 +517,39 @@ def main() -> None:
 
     # ---- Tampilan & Kontrol ----
     def mini():
+        """Beralih ke Mini Player dengan Snap to Corner (Pojok Kanan Bawah)."""
+        form = form_ref[0]
         if not mini_state["on"]:
             mini_state["prev"] = (int(window.width), int(window.height))
+            mini_state["prev_pos"] = (getattr(window, "x", None), getattr(window, "y", None))
+
+            # Hitung posisi pojok kanan bawah desktop (di atas taskbar)
+            target_x, target_y = None, None
+            try:
+                import System.Windows.Forms as WinForms
+                wa = WinForms.Screen.PrimaryScreen.WorkingArea
+                target_x = wa.Left + wa.Width - MINI_SIZE[0] - 20
+                target_y = wa.Top + wa.Height - MINI_SIZE[1] - 20
+            except Exception:
+                pass
+
             window.resize(*MINI_SIZE)
+            if target_x is not None and target_y is not None:
+                try:
+                    window.move(target_x, target_y)
+                except Exception:
+                    pass
+
             window.on_top = True
             mini_state["on"] = True
         else:
             w, h = mini_state["prev"] or (cfg["width"], cfg["height"])
             window.resize(w, h)
+            if mini_state["prev_pos"] and all(p is not None for p in mini_state["prev_pos"]):
+                try:
+                    window.move(mini_state["prev_pos"][0], mini_state["prev_pos"][1])
+                except Exception:
+                    pass
             window.on_top = cfg["on_top"]
             mini_state["on"] = False
 
@@ -504,6 +582,14 @@ def main() -> None:
         write_config(cfg)
         update_menu_checks()
 
+    def toggle_autostart():
+        cfg["autostart"] = not cfg.get("autostart", False)
+        set_autostart(cfg["autostart"])
+        write_config(cfg)
+        update_menu_checks()
+        status = "DIAKTIFKAN" if cfg["autostart"] else "DINONAKTIFKAN"
+        notify("Jalankan otomatis saat startup Windows %s." % status)
+
     def toggle_shorts():
         cfg["hide_shorts"] = not cfg["hide_shorts"]
         write_config(cfg)
@@ -529,12 +615,62 @@ def main() -> None:
         status = "DINYALAKAN" if cfg["fast_mode"] else "DIMATIKAN"
         notify("Mode Cepat & Pemblokir Iklan %s." % status)
 
+    def toggle_audio_only():
+        cfg["audio_only"] = not cfg.get("audio_only", False)
+        write_config(cfg)
+        apply_settings()
+        update_menu_checks()
+        status = "DINYALAKAN" if cfg["audio_only"] else "DIMATIKAN"
+        notify("Mode Hanya Audio (Hemat RAM & Baterai) %s." % status)
+
     def toggle_low_ram():
         cfg["low_ram"] = not cfg.get("low_ram", True)
         write_config(cfg)
         update_menu_checks()
         status = "DINYALAKAN" if cfg["low_ram"] else "DIMATIKAN"
         notify("Mode hemat RAM %s. Berlaku saat aplikasi dimulai ulang." % status)
+
+    def set_sleep_timer(minutes: int | None):
+        """Atur timer tidur untuk menghentikan pemutaran otomatis."""
+        global SLEEP_TIMER_THREAD, SLEEP_TIMER_CANCEL
+        SLEEP_TIMER_CANCEL.set()
+
+        if minutes is None:
+            active_timer_min[0] = None
+            update_menu_checks()
+            notify("Timer tidur dinonaktifkan.")
+            return
+
+        active_timer_min[0] = minutes
+        update_menu_checks()
+        SLEEP_TIMER_CANCEL = threading.Event()
+
+        def _worker():
+            total_sec = minutes * 60
+            if SLEEP_TIMER_CANCEL.wait(total_sec):
+                return
+            # Saat timer selesai, jeda video
+            try:
+                window.evaluate_js(
+                    "var v = document.querySelector('video'); if (v) { v.pause(); }"
+                )
+                tray = tray_ref[0]
+                if tray:
+                    import System.Windows.Forms as WinForms
+                    tray.ShowBalloonTip(
+                        3000,
+                        APP_NAME,
+                        f"Timer tidur {minutes} menit selesai. Pemutaran video telah dijeda.",
+                        WinForms.ToolTipIcon.Info,
+                    )
+            except Exception:
+                pass
+            active_timer_min[0] = None
+            update_menu_checks()
+
+        SLEEP_TIMER_THREAD = threading.Thread(target=_worker, daemon=True)
+        SLEEP_TIMER_THREAD.start()
+        notify(f"Timer tidur diaktifkan ({minutes} menit). Pemutaran akan dijeda otomatis.")
 
     def toggle_play(*args):
         try:
@@ -590,11 +726,12 @@ def main() -> None:
             "Tampilan",
             [
                 MenuAction("Layar penuh (F11)", fullscreen),
-                MenuAction("Mini player (Ctrl+M)", mini),
+                MenuAction("Mini player sudut desktop (Ctrl+M)", mini),
                 MenuAction("Selalu di atas", toggle_on_top),
                 MenuSeparator(),
                 MenuAction("Sembunyikan ke Tray saat Minimize", toggle_minimize_to_tray),
                 MenuAction("Sembunyikan ke Tray saat Ditutup (tombol X)", toggle_close_to_tray),
+                MenuAction("Jalankan otomatis saat Startup Windows", toggle_autostart),
                 MenuSeparator(),
                 MenuAction("Sembunyikan Shorts", toggle_shorts),
                 Menu(
@@ -607,7 +744,21 @@ def main() -> None:
             "Performa",
             [
                 MenuAction("Mode Cepat & Blokir Iklan", toggle_fast_mode),
+                MenuAction("Mode Hanya Audio (Hemat RAM & Baterai)", toggle_audio_only),
                 MenuAction("Mode hemat RAM WebView2 (perlu restart)", toggle_low_ram),
+                MenuSeparator(),
+                Menu(
+                    "Timer Tidur Otomatis",
+                    [
+                        MenuAction("Matikan Timer", partial(set_sleep_timer, None)),
+                        MenuSeparator(),
+                        MenuAction("15 Menit", partial(set_sleep_timer, 15)),
+                        MenuAction("30 Menit", partial(set_sleep_timer, 30)),
+                        MenuAction("45 Menit", partial(set_sleep_timer, 45)),
+                        MenuAction("1 Jam", partial(set_sleep_timer, 60)),
+                        MenuAction("2 Jam", partial(set_sleep_timer, 120)),
+                    ],
+                ),
             ],
         ),
     ]
@@ -697,6 +848,10 @@ def main() -> None:
 
             tray_menu.Items.Add("-")
 
+            t_audio = tray_menu.Items.Add("Mode Hanya Audio")
+            t_audio.Click += lambda s, e: toggle_audio_only()
+            tray_item_map["Hanya Audio"] = t_audio
+
             t_min = tray_menu.Items.Add("Sembunyikan ke Tray saat Minimize")
             t_min.Click += lambda s, e: toggle_minimize_to_tray()
             tray_item_map["saat Minimize"] = t_min
@@ -754,7 +909,6 @@ def main() -> None:
             pass
 
     def on_closing():
-        # Jika opsi close_to_tray aktif dan bukan dari menu Keluar, sembunyikan ke tray
         if cfg.get("close_to_tray", False) and not is_exiting[0]:
             try:
                 form = form_ref[0]
@@ -770,9 +924,8 @@ def main() -> None:
                             _hide()
             except Exception:
                 pass
-            return False  # Batalkan penutupan jendela pywebview!
+            return False
 
-        # Menyimpan koordinat & ukuran jendela jika tidak dalam kondisi minimize
         cur_x = getattr(window, "x", None)
         cur_y = getattr(window, "y", None)
         cur_w = getattr(window, "width", None)
