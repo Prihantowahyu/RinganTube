@@ -688,6 +688,85 @@ def main() -> None:
         except Exception:
             pass
 
+    # ── Direktori Unduhan ──────────────────────────────────────────────────────
+    DOWNLOAD_DIR_VIDEO = Path.home() / "Videos" / "RinganTube"
+    DOWNLOAD_DIR_AUDIO = Path.home() / "Music" / "RinganTube"
+
+    def _run_download(url: str, ydl_opts: dict, label: str, out_dir: Path):
+        """Worker thread: jalankan yt-dlp di latar belakang dan kirim notif balloon."""
+        out_dir.mkdir(parents=True, exist_ok=True)
+        tray = tray_ref[0]
+
+        def _balloon(title: str, msg: str, is_error: bool = False):
+            if tray:
+                try:
+                    import System.Windows.Forms as WinForms
+                    icon = WinForms.ToolTipIcon.Error if is_error else WinForms.ToolTipIcon.Info
+                    tray.ShowBalloonTip(4000, title, msg, icon)
+                except Exception:
+                    pass
+
+        try:
+            import yt_dlp  # noqa: PLC0415
+            _balloon(APP_NAME, f"Mengunduh {label}...\nHarap tunggu, proses berjalan di latar belakang.")
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                ydl.download([url])
+            _balloon("✅ Unduhan Selesai!", f"{label} berhasil diunduh.\nFile tersimpan di: {out_dir}")
+        except ImportError:
+            _balloon("❌ yt-dlp tidak ditemukan", "Pastikan yt-dlp sudah terinstal:\npip install yt-dlp", is_error=True)
+        except Exception as exc:  # noqa: BLE001
+            _balloon("❌ Unduhan Gagal", str(exc)[:200], is_error=True)
+
+    def download_video(*args):
+        """Unduh video YouTube (MP4 terbaik tanpa ffmpeg)."""
+        try:
+            url = window.evaluate_js("location.href") or ""
+        except Exception:
+            url = ""
+        url = str(url).strip()
+        if not any(h in url for h in ALLOWED_HOSTS):
+            notify("Buka halaman video YouTube terlebih dahulu, lalu pilih Unduh Video.")
+            return
+        DOWNLOAD_DIR_VIDEO.mkdir(parents=True, exist_ok=True)
+        opts = {
+            "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+            "outtmpl": str(DOWNLOAD_DIR_VIDEO / "%(title)s.%(ext)s"),
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+        }
+        t = threading.Thread(
+            target=_run_download,
+            args=(url, opts, "Video (MP4)", DOWNLOAD_DIR_VIDEO),
+            daemon=True,
+        )
+        t.start()
+
+    def download_audio(*args):
+        """Unduh audio-only YouTube (M4A terbaik tanpa ffmpeg)."""
+        try:
+            url = window.evaluate_js("location.href") or ""
+        except Exception:
+            url = ""
+        url = str(url).strip()
+        if not any(h in url for h in ALLOWED_HOSTS):
+            notify("Buka halaman video YouTube terlebih dahulu, lalu pilih Unduh Audio.")
+            return
+        DOWNLOAD_DIR_AUDIO.mkdir(parents=True, exist_ok=True)
+        opts = {
+            "format": "bestaudio[ext=m4a]/bestaudio/best",
+            "outtmpl": str(DOWNLOAD_DIR_AUDIO / "%(title)s.%(ext)s"),
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+        }
+        t = threading.Thread(
+            target=_run_download,
+            args=(url, opts, "Audio (M4A)", DOWNLOAD_DIR_AUDIO),
+            daemon=True,
+        )
+        t.start()
+
     def exit_application(*args):
         global GLOBAL_TRAY_ICON, GLOBAL_TRAY_CONTAINER
         is_exiting[0] = True
@@ -759,6 +838,13 @@ def main() -> None:
                         MenuAction("2 Jam", partial(set_sleep_timer, 120)),
                     ],
                 ),
+            ],
+        ),
+        Menu(
+            "Unduh",
+            [
+                MenuAction("Unduh Video (MP4)", download_video),
+                MenuAction("Unduh Hanya Audio (M4A)", download_audio),
             ],
         ),
     ]
@@ -863,6 +949,14 @@ def main() -> None:
             t_fast = tray_menu.Items.Add("Mode Cepat & Blokir Iklan")
             t_fast.Click += lambda s, e: toggle_fast_mode()
             tray_item_map["Mode Cepat"] = t_fast
+
+            tray_menu.Items.Add("-")
+
+            t_dl_vid = tray_menu.Items.Add("⬇ Unduh Video (MP4)")
+            t_dl_vid.Click += lambda s, e: download_video()
+
+            t_dl_aud = tray_menu.Items.Add("🎵 Unduh Hanya Audio (M4A)")
+            t_dl_aud.Click += lambda s, e: download_audio()
 
             tray_menu.Items.Add("-")
 
