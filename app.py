@@ -51,6 +51,8 @@ DEFAULTS = {
     "audio_only": False,       # Mode hanya audio (matikan video canvas/rendering)
     "quality": "auto",         # auto / tiny / small / medium / large / hd720
     "hide_shorts": False,
+    "force_h264": False,       # Tolak VP9/AV1 agar YouTube mengirim H.264
+    "potato": False,           # Mode PC Kentang: kurangi efek visual
     "on_top": False,
     "minimize_to_tray": True,  # Sembunyikan ke tray saat diminimize
     "close_to_tray": False,    # Sembunyikan ke tray saat tombol X ditekan
@@ -130,6 +132,15 @@ BOOTSTRAP_JS = r"""
             '#player-ads{display:none !important}',
             '.ytp-ad-module{display:none !important}',
             '.ytp-ad-overlay-container{display:none !important}'
+          );
+        }
+
+        if (c.potato) {
+          rules.push(
+            '*{animation:none !important; transition:none !important; backdrop-filter:none !important; box-shadow:none !important}',
+            '#cinematics, #cinematics-container{display:none !important}',
+            'ytd-comments#comments{display:none !important}',
+            'ytd-video-preview, #video-preview, ytd-moving-thumbnail-renderer{display:none !important}'
           );
         }
 
@@ -226,6 +237,24 @@ BOOTSTRAP_JS = r"""
     }, true);
 
   } catch (e) {}
+})();
+"""
+
+# Harus berjalan sebelum skrip YouTube, saat dokumen baru dibuat
+H264_JS = r"""
+(function () {
+  if (!/(^|\.)youtube\.com$/.test(location.hostname)) return;
+  var blocked = /vp8|vp9|vp09|av01/i;
+  if (window.MediaSource) {
+    var supported = MediaSource.isTypeSupported.bind(MediaSource);
+    MediaSource.isTypeSupported = function (t) {
+      return blocked.test(t) ? false : supported(t);
+    };
+  }
+  var canPlay = HTMLMediaElement.prototype.canPlayType;
+  HTMLMediaElement.prototype.canPlayType = function (t) {
+    return blocked.test(t) ? '' : canPlay.call(this, t);
+  };
 })();
 """
 
@@ -400,6 +429,7 @@ def main() -> None:
             "hide": cfg.get("hide_shorts", False),
             "fast": cfg.get("fast_mode", True),
             "audio_only": cfg.get("audio_only", False),
+            "potato": cfg.get("potato", False),
             "q": cfg.get("quality", "auto"),
         })
         try:
@@ -432,6 +462,10 @@ def main() -> None:
                         item.Checked = bool(cfg.get("fast_mode", True))
                     elif title.startswith("Mode Hanya Audio"):
                         item.Checked = bool(cfg.get("audio_only", False))
+                    elif "H.264" in title:
+                        item.Checked = bool(cfg.get("force_h264", False))
+                    elif "PC Kentang" in title:
+                        item.Checked = bool(cfg.get("potato", False))
                     elif "hemat RAM" in title:
                         item.Checked = bool(cfg.get("low_ram", True))
 
@@ -636,6 +670,41 @@ def main() -> None:
         status = "DINYALAKAN" if cfg["low_ram"] else "DIMATIKAN"
         notify("Mode hemat RAM %s. Berlaku saat aplikasi dimulai ulang." % status)
 
+    def toggle_potato():
+        cfg["potato"] = not cfg.get("potato", False)
+        write_config(cfg)
+        apply_settings()
+        update_menu_checks()
+
+    def toggle_h264():
+        cfg["force_h264"] = not cfg.get("force_h264", False)
+        write_config(cfg)
+        update_menu_checks()
+        notify("Pengaturan H.264 berlaku setelah aplikasi dimulai ulang (Keluar lewat ikon tray).")
+
+    h264_done = [False]
+
+    def install_h264():
+        """Daftarkan H264_JS sekali, lalu muat ulang agar halaman pertama ikut kena."""
+        if h264_done[0] or not cfg.get("force_h264", False):
+            return
+        try:
+            import System.Windows.Forms as WinForms
+            form = window.native
+
+            def _add():
+                form.webview.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(H264_JS)
+                form.webview.CoreWebView2.Reload()
+
+            h264_done[0] = True
+            if form.InvokeRequired:
+                form.Invoke(WinForms.MethodInvoker(_add))
+            else:
+                _add()
+        except Exception as exc:
+            h264_done[0] = False
+            print("Gagal memasang paksa H.264:", exc)
+
     def set_sleep_timer(minutes: int | None):
         """Atur timer tidur untuk menghentikan pemutaran otomatis."""
         global SLEEP_TIMER_THREAD, SLEEP_TIMER_CANCEL
@@ -700,10 +769,58 @@ def main() -> None:
 
     def _run_download(url: str, ydl_opts: dict, label: str, out_dir: Path):
         """Worker thread: jalankan yt-dlp di latar belakang dan kirim notif balloon."""
-        out_dir.mkdir(parents=True, exist_ok=True)
         tray = tray_ref[0]
+        log_file = CONFIG_DIR / "download.log"
+
+        def _log(msg):
+            try:
+                CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+                with log_file.open("a", encoding="utf-8") as f:
+                    f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + str(msg) + "\n")
+            except OSError:
+                pass
+
+        def _toast(msg):
+            """Status di dalam jendela, tidak bergantung pada notifikasi Windows."""
+            try:
+                window.evaluate_js(
+                    "(function(m){var d=document.getElementById('rt-toast');"
+                    "if(!d){d=document.createElement('div');d.id='rt-toast';"
+                    "d.style.cssText='position:fixed;left:16px;bottom:16px;z-index:999999;"
+                    "max-width:80%%;padding:10px 14px;background:#222;color:#fff;"
+                    "font:14px sans-serif;border-radius:8px;white-space:pre-wrap';"
+                    "document.body.appendChild(d);}d.textContent=m;"
+                    "clearTimeout(window.__rtToast);"
+                    "window.__rtToast=setTimeout(function(){d.remove()},15000);})(%s)"
+                    % json.dumps(msg)
+                )
+            except Exception as exc:
+                _log("toast gagal: %s" % exc)
+
+        class _Logger:
+            def debug(self, msg):
+                pass
+
+            def info(self, msg):
+                pass
+
+            def warning(self, msg):
+                _log("PERINGATAN " + msg)
+
+            def error(self, msg):
+                _log("ERROR " + msg)
+
+        last = [0.0]
+
+        def _progress(d):
+            if d.get("status") == "downloading" and time.time() - last[0] > 2:
+                last[0] = time.time()
+                mb = (d.get("downloaded_bytes") or 0) / 1048576
+                _toast("Mengunduh %s: %.1f MB" % (label, mb))
 
         def _balloon(title: str, msg: str, is_error: bool = False):
+            _log(title + " " + msg)
+            _toast(title + "\n" + msg)
             if tray:
                 try:
                     import System.Windows.Forms as WinForms
@@ -713,7 +830,11 @@ def main() -> None:
                     pass
 
         try:
+            _log("Mulai: " + url)
+            _toast("Menyiapkan unduhan %s..." % label)
+            out_dir.mkdir(parents=True, exist_ok=True)
             import yt_dlp  # noqa: PLC0415
+            ydl_opts = dict(ydl_opts, logger=_Logger(), no_warnings=False, progress_hooks=[_progress])
             _balloon(APP_NAME, f"Mengunduh {label}...\nHarap tunggu, proses berjalan di latar belakang.")
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 ydl.download([url])
@@ -721,7 +842,7 @@ def main() -> None:
         except ImportError:
             _balloon("❌ yt-dlp tidak ditemukan", "Pastikan yt-dlp sudah terinstal:\npip install yt-dlp", is_error=True)
         except Exception as exc:  # noqa: BLE001
-            _balloon("❌ Unduhan Gagal", str(exc)[:200], is_error=True)
+            _balloon("❌ Unduhan Gagal", str(exc)[:200] + "\nLog: %s" % log_file, is_error=True)
 
     def download_video(*args):
         """Unduh video YouTube. Kualitas tinggi hanya jika ffmpeg tersedia."""
@@ -733,7 +854,6 @@ def main() -> None:
         if not is_youtube_url(url):
             notify("Buka halaman video YouTube terlebih dahulu, lalu pilih Unduh Video.")
             return
-        DOWNLOAD_DIR_VIDEO.mkdir(parents=True, exist_ok=True)
         opts = {
             # Menggabungkan video+audio terpisah butuh ffmpeg
             "format": (
@@ -763,7 +883,6 @@ def main() -> None:
         if not is_youtube_url(url):
             notify("Buka halaman video YouTube terlebih dahulu, lalu pilih Unduh Audio.")
             return
-        DOWNLOAD_DIR_AUDIO.mkdir(parents=True, exist_ok=True)
         opts = {
             "format": "bestaudio[ext=m4a]/bestaudio/best",
             "outtmpl": str(DOWNLOAD_DIR_AUDIO / "%(title)s.%(ext)s"),
@@ -877,6 +996,8 @@ def main() -> None:
                 MenuAction("Mode Cepat & Blokir Iklan", toggle_fast_mode),
                 MenuAction("Mode Hanya Audio (Hemat RAM & Baterai)", toggle_audio_only),
                 MenuAction("Mode hemat RAM WebView2 (perlu restart)", toggle_low_ram),
+                MenuAction("Paksa H.264 (perlu restart)", toggle_h264),
+                MenuAction("Mode PC Kentang", toggle_potato),
                 MenuSeparator(),
                 Menu(
                     "Timer Tidur Otomatis",
@@ -1115,6 +1236,7 @@ def main() -> None:
 
     window.events.shown += setup_tray_and_menu
     window.events.loaded += apply_settings
+    window.events.loaded += install_h264
     window.events.closing += on_closing
 
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
