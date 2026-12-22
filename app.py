@@ -21,6 +21,7 @@ import shutil
 import sys
 import threading
 import time
+import webbrowser
 import winreg
 from functools import partial
 from pathlib import Path
@@ -777,6 +778,47 @@ def main() -> None:
         )
         t.start()
 
+    def open_savefrom(*args):
+        """Salin link video lalu buka SaveFrom.net di browser bawaan."""
+        try:
+            url = str(window.evaluate_js("location.href") or "").strip()
+        except Exception:
+            url = ""
+        path = urlparse(url).path
+        if not is_youtube_url(url) or not (path == "/watch" or path.startswith("/shorts/")):
+            notify("Buka halaman video YouTube terlebih dahulu.")
+            return
+
+        copied = False
+        try:
+            import System.Windows.Forms as WinForms
+
+            def _copy():
+                WinForms.Clipboard.SetText(url)
+
+            form = form_ref[0]
+            if form and form.InvokeRequired:
+                form.Invoke(WinForms.MethodInvoker(_copy))
+            else:
+                _copy()
+            copied = True
+        except Exception:
+            pass
+
+        webbrowser.open("https://savefrom.net/")
+        if not copied:
+            notify("Link gagal disalin. Salin manual: " + url)
+        elif tray_ref[0]:
+            try:
+                import System.Windows.Forms as WinForms
+                tray_ref[0].ShowBalloonTip(
+                    4000, APP_NAME,
+                    "Link video sudah disalin. Tekan Ctrl+V di SaveFrom.net.",
+                    WinForms.ToolTipIcon.Info,
+                )
+            except Exception:
+                pass
+
     def exit_application(*args):
         global GLOBAL_TRAY_ICON, GLOBAL_TRAY_CONTAINER
         is_exiting[0] = True
@@ -855,6 +897,8 @@ def main() -> None:
             [
                 MenuAction("Unduh Video (MP4)", download_video),
                 MenuAction("Unduh Hanya Audio (M4A)", download_audio),
+                MenuSeparator(),
+                MenuAction("Unduh lewat SaveFrom.net (browser)", open_savefrom),
             ],
         ),
     ]
@@ -967,6 +1011,9 @@ def main() -> None:
 
             t_dl_aud = tray_menu.Items.Add("🎵 Unduh Hanya Audio (M4A)")
             t_dl_aud.Click += lambda s, e: download_audio()
+
+            t_savefrom = tray_menu.Items.Add("Unduh lewat SaveFrom.net")
+            t_savefrom.Click += open_savefrom
 
             tray_menu.Items.Add("-")
 
