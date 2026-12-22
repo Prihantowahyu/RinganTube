@@ -17,6 +17,7 @@ Fitur Unggulan v2.0:
 import ctypes
 import json
 import os
+import shutil
 import sys
 import threading
 import time
@@ -184,9 +185,11 @@ BOOTSTRAP_JS = r"""
         var adElement = document.querySelector('.ad-showing, .ad-interrupting');
         var video = document.querySelector('video');
         if (adElement && video) {
-          if (!video.muted) {
-            video.muted = true;
+          // Simpan pilihan pengguna sekali saja, sebelum diubah
+          if (!window.__rtSaved) {
+            window.__rtSaved = { muted: video.muted, rate: video.playbackRate };
           }
+          video.muted = true;
           if (video.playbackRate < 16) {
             video.playbackRate = 16;
           }
@@ -195,8 +198,10 @@ BOOTSTRAP_JS = r"""
               video.currentTime = video.duration - 0.1;
             }
           }
-        } else if (video && video.playbackRate > 2) {
-          video.playbackRate = 1;
+        } else if (video && window.__rtSaved) {
+          video.muted = window.__rtSaved.muted;
+          video.playbackRate = window.__rtSaved.rate;
+          window.__rtSaved = null;
         }
       } catch (e) {}
     }
@@ -424,7 +429,7 @@ def main() -> None:
                         item.Checked = bool(cfg.get("hide_shorts", False))
                     elif "Mode Cepat" in title:
                         item.Checked = bool(cfg.get("fast_mode", True))
-                    elif "Hanya Audio" in title:
+                    elif title.startswith("Mode Hanya Audio"):
                         item.Checked = bool(cfg.get("audio_only", False))
                     elif "hemat RAM" in title:
                         item.Checked = bool(cfg.get("low_ram", True))
@@ -718,18 +723,23 @@ def main() -> None:
             _balloon("❌ Unduhan Gagal", str(exc)[:200], is_error=True)
 
     def download_video(*args):
-        """Unduh video YouTube (MP4 terbaik tanpa ffmpeg)."""
+        """Unduh video YouTube. Kualitas tinggi hanya jika ffmpeg tersedia."""
         try:
             url = window.evaluate_js("location.href") or ""
         except Exception:
             url = ""
         url = str(url).strip()
-        if not any(h in url for h in ALLOWED_HOSTS):
+        if not is_youtube_url(url):
             notify("Buka halaman video YouTube terlebih dahulu, lalu pilih Unduh Video.")
             return
         DOWNLOAD_DIR_VIDEO.mkdir(parents=True, exist_ok=True)
         opts = {
-            "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+            # Menggabungkan video+audio terpisah butuh ffmpeg
+            "format": (
+                "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
+                if shutil.which("ffmpeg")
+                else "best[ext=mp4]/best"
+            ),
             "outtmpl": str(DOWNLOAD_DIR_VIDEO / "%(title)s.%(ext)s"),
             "quiet": True,
             "no_warnings": True,
@@ -749,7 +759,7 @@ def main() -> None:
         except Exception:
             url = ""
         url = str(url).strip()
-        if not any(h in url for h in ALLOWED_HOSTS):
+        if not is_youtube_url(url):
             notify("Buka halaman video YouTube terlebih dahulu, lalu pilih Unduh Audio.")
             return
         DOWNLOAD_DIR_AUDIO.mkdir(parents=True, exist_ok=True)
