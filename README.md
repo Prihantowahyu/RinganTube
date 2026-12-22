@@ -16,6 +16,13 @@ Klien YouTube super ringan untuk Windows. Aplikasi ini hanya satu file Python ke
 - Login/cookie tersimpan di `%APPDATA%\RinganTube\profile`
 - Bisa dibuka dengan link: `RinganTube.exe https://www.youtube.com/watch?v=...`
 
+## Fitur tambahan (v2.4.0)
+
+- Unduh video/audio (butuh Deno; ffmpeg untuk kualitas tinggi), buka folder unduhan
+- Paksa H.264 dan Mode PC Kentang di menu Performa
+- Kecepatan putar: `]` lebih cepat, `[` lebih lambat, `\` kembali 1x
+- Lanjutkan video terakhir, cek pembaruan, hanya satu jendela aplikasi
+
 ## Soal RAM
 
 Mode hemat RAM mengirim flag Chromium ke WebView2 (batas proses renderer, batas heap JavaScript, tanpa ekstensi/sinkronisasi/update komponen di latar belakang). Menurunkan batas kualitas video juga mengurangi beban. Hasilnya tergantung PC dan video yang diputar, dan YouTube sendiri tetap halaman web yang berat, jadi pemakaian memori tidak akan sekecil aplikasi native biasa. Cek di Task Manager (proses `msedgewebview2.exe`). Jika video terasa patah-patah, matikan mode hemat RAM dari menu Performa lalu buka ulang aplikasi.

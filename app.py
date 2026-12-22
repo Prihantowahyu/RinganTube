@@ -1,4 +1,4 @@
-"""RinganTube v2.0 - Klien YouTube Super Ringan, Cepat, dan Bersih untuk Windows.
+"""RinganTube - Klien YouTube Super Ringan, Cepat, dan Bersih untuk Windows.
 
 Memakai Microsoft Edge WebView2 (bawaan Windows 10/11) lewat pywebview.
 Tidak menyertakan mesin browser terpisah, hemat RAM dan efisien CPU.
@@ -21,6 +21,7 @@ import shutil
 import sys
 import threading
 import time
+import urllib.request
 import webbrowser
 import winreg
 from functools import partial
@@ -31,6 +32,8 @@ import webview
 from webview.menu import Menu, MenuAction, MenuSeparator
 
 APP_NAME = "RinganTube"
+APP_VERSION = "2.4.0"
+REPO = "Prihantowahyu/RinganTube"
 HOME_URL = "https://www.youtube.com/"
 MOBILE_URL = "https://m.youtube.com/"
 ALLOWED_HOSTS = ("youtube.com", "youtu.be")
@@ -53,6 +56,8 @@ DEFAULTS = {
     "hide_shorts": False,
     "force_h264": False,       # Tolak VP9/AV1 agar YouTube mengirim H.264
     "potato": False,           # Mode PC Kentang: kurangi efek visual
+    "resume": False,           # Lanjutkan video terakhir saat dibuka
+    "last_url": "",
     "on_top": False,
     "minimize_to_tray": True,  # Sembunyikan ke tray saat diminimize
     "close_to_tray": False,    # Sembunyikan ke tray saat tombol X ditekan
@@ -226,7 +231,13 @@ BOOTSTRAP_JS = r"""
 
     document.addEventListener('keydown', function (e) {
       try {
-        if (e.key === 'F11') {
+        var t = e.target, v = document.querySelector('video');
+        var typing = t && (t.isContentEditable || /INPUT|TEXTAREA/.test(t.tagName));
+        if (v && !typing && !e.ctrlKey && !e.altKey && '[]\\'.indexOf(e.key) >= 0) {
+          e.preventDefault();
+          v.playbackRate = e.key === '\\' ? 1 :
+            Math.min(3, Math.max(0.25, v.playbackRate + (e.key === ']' ? 0.25 : -0.25)));
+        } else if (e.key === 'F11') {
           e.preventDefault();
           pywebview.api.fullscreen();
         } else if (e.ctrlKey && (e.key === 'm' || e.key === 'M')) {
@@ -386,7 +397,47 @@ def read_clipboard() -> str:
         user32.CloseClipboard()
 
 
+def acquire_single_instance() -> bool:
+    """False jika RinganTube sudah berjalan; jendela lama dimunculkan."""
+    if os.name != "nt":
+        return True
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    # Handle sengaja tidak ditutup: mutex hidup selama proses berjalan
+    kernel32.CreateMutexW(None, False, "RinganTube_single_instance")
+    if ctypes.get_last_error() != 183:  # ERROR_ALREADY_EXISTS
+        return True
+    if len(sys.argv) > 1 and is_youtube_url(sys.argv[1]):
+        try:
+            (CONFIG_DIR / "open.txt").write_text(sys.argv[1], encoding="utf-8")
+        except OSError:
+            pass
+    user32 = ctypes.windll.user32
+    hwnd = user32.FindWindowW(None, APP_NAME)
+    if hwnd:
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        user32.ShowWindow(hwnd, 5)  # SW_SHOW
+        user32.SetForegroundWindow(hwnd)
+    return False
+
+
+def newer_release() -> str:
+    """Tag rilis terbaru jika lebih baru dari APP_VERSION, selain itu ''."""
+    try:
+        req = urllib.request.Request(
+            "https://api.github.com/repos/%s/releases/latest" % REPO,
+            headers={"User-Agent": APP_NAME},
+        )
+        with urllib.request.urlopen(req, timeout=8) as res:
+            tag = json.load(res)["tag_name"]
+        parse = lambda v: tuple(int(p) for p in v.lstrip("vV").split("."))
+        return tag if parse(tag) > parse(APP_VERSION) else ""
+    except Exception:
+        return ""
+
+
 def main() -> None:
+    if not acquire_single_instance():
+        return
     cfg = load_config()
 
     if cfg.get("low_ram", True):
@@ -399,7 +450,8 @@ def main() -> None:
 
     window = webview.create_window(
         APP_NAME,
-        start_url(),
+        (cfg["last_url"] if cfg["resume"] and len(sys.argv) < 2
+         and is_youtube_url(cfg["last_url"]) else start_url()),
         width=cfg["width"],
         height=cfg["height"],
         x=cfg["x"],
@@ -464,6 +516,8 @@ def main() -> None:
                         item.Checked = bool(cfg.get("audio_only", False))
                     elif "H.264" in title:
                         item.Checked = bool(cfg.get("force_h264", False))
+                    elif "video terakhir" in title:
+                        item.Checked = bool(cfg.get("resume", False))
                     elif "PC Kentang" in title:
                         item.Checked = bool(cfg.get("potato", False))
                     elif "hemat RAM" in title:
@@ -938,6 +992,60 @@ def main() -> None:
             except Exception:
                 pass
 
+    def toggle_resume():
+        cfg["resume"] = not cfg.get("resume", False)
+        write_config(cfg)
+        update_menu_checks()
+
+    def open_downloads(folder):
+        folder.mkdir(parents=True, exist_ok=True)
+        os.startfile(folder)
+
+    def show_update():
+        tag = newer_release()
+        if tag:
+            webbrowser.open("https://github.com/%s/releases/latest" % REPO)
+        else:
+            notify("Tidak ada versi baru, atau pengecekan gagal. Versi Anda: " + APP_VERSION)
+
+    def watcher():
+        """Catat video terakhir, terima link dari instance kedua, cek update sekali."""
+        tag = newer_release()
+        if tag and tray_ref[0]:
+            try:
+                import System.Windows.Forms as WinForms
+                tray_ref[0].ShowBalloonTip(
+                    5000, APP_NAME, "Versi %s tersedia. Lihat menu Navigasi." % tag,
+                    WinForms.ToolTipIcon.Info)
+            except Exception:
+                pass
+        inbox = CONFIG_DIR / "open.txt"
+        while not is_exiting[0]:
+            time.sleep(3)
+            try:
+                if inbox.exists():
+                    url = inbox.read_text(encoding="utf-8").strip()
+                    inbox.unlink()
+                    if is_youtube_url(url):
+                        window.load_url(url)
+                        restore_window()
+                if not cfg.get("resume"):
+                    continue
+                url, pos = window.evaluate_js(
+                    "[location.href, (document.querySelector('video')||{}).currentTime||0]")
+                if urlparse(url).path == "/watch" and is_youtube_url(url):
+                    parts = urlparse(url)
+                    query = [p for p in parts.query.split("&") if not p.startswith("t=")]
+                    query.append("t=%ds" % int(pos))
+                    cfg["last_url"] = parts._replace(query="&".join(query)).geturl()
+                    write_config(cfg)
+            except Exception:
+                pass
+
+    def start_watcher():
+        window.events.shown -= start_watcher
+        threading.Thread(target=watcher, daemon=True).start()
+
     def exit_application(*args):
         global GLOBAL_TRAY_ICON, GLOBAL_TRAY_CONTAINER
         is_exiting[0] = True
@@ -970,6 +1078,9 @@ def main() -> None:
                 MenuAction("Muat ulang", reload_page),
                 MenuSeparator(),
                 MenuAction("Buka link dari clipboard", open_clipboard_link),
+                MenuSeparator(),
+                MenuAction("Lanjutkan video terakhir saat dibuka", toggle_resume),
+                MenuAction("Cek pembaruan", show_update),
             ],
         ),
         Menu(
@@ -1020,6 +1131,9 @@ def main() -> None:
                 MenuAction("Unduh Hanya Audio (M4A)", download_audio),
                 MenuSeparator(),
                 MenuAction("Unduh lewat SaveFrom.net (browser)", open_savefrom),
+                MenuSeparator(),
+                MenuAction("Buka folder video", partial(open_downloads, DOWNLOAD_DIR_VIDEO)),
+                MenuAction("Buka folder audio", partial(open_downloads, DOWNLOAD_DIR_AUDIO)),
             ],
         ),
     ]
@@ -1238,6 +1352,7 @@ def main() -> None:
     window.events.loaded += apply_settings
     window.events.loaded += install_h264
     window.events.closing += on_closing
+    window.events.shown += start_watcher
 
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
     webview.start(menu=menu, private_mode=False, storage_path=str(PROFILE_DIR))
