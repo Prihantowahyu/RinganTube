@@ -1064,6 +1064,59 @@ def main() -> None:
             GLOBAL_TRAY_CONTAINER = None
         window.destroy()
 
+    def show_about(*args):
+        form = form_ref[0]
+        if not form:
+            return
+        import System.Windows.Forms as WinForms
+        import System.Drawing as Drawing
+
+        def _show():
+            gelap = Drawing.Color.FromArgb(10, 22, 56)
+            dlg = WinForms.Form()
+            dlg.Text = "Tentang Pembuat"
+            dlg.ClientSize = Drawing.Size(380, 300)
+            dlg.FormBorderStyle = WinForms.FormBorderStyle.FixedDialog
+            dlg.StartPosition = WinForms.FormStartPosition.CenterParent
+            dlg.MaximizeBox = False
+            dlg.MinimizeBox = False
+            dlg.BackColor = gelap
+
+            def label(teks, y, ukuran, warna, tinggi=28, tebal=False):
+                lb = WinForms.Label()
+                lb.Text = teks
+                lb.SetBounds(10, y, 360, tinggi)
+                lb.TextAlign = Drawing.ContentAlignment.MiddleCenter
+                gaya = Drawing.FontStyle.Bold if tebal else Drawing.FontStyle.Regular
+                lb.Font = Drawing.Font("Segoe UI", ukuran, gaya)
+                lb.ForeColor = Drawing.Color.FromArgb(*warna)
+                dlg.Controls.Add(lb)
+
+            def tombol(teks, y, url):
+                b = WinForms.Button()
+                b.Text = teks
+                b.SetBounds(60, y, 260, 34)
+                b.FlatStyle = WinForms.FlatStyle.Flat
+                b.ForeColor = Drawing.Color.White
+                b.BackColor = Drawing.Color.FromArgb(20, 60, 130)
+                b.Click += lambda s, e: webbrowser.open(url)
+                dlg.Controls.Add(b)
+
+            label(APP_NAME, 14, 22, (53, 224, 255), 44, True)
+            label("Versi " + APP_VERSION, 58, 9, (159, 220, 255), 20)
+            label("Dibuat oleh", 90, 9, (200, 200, 200), 20)
+            label("Wahyu Prihanto", 110, 15, (255, 255, 255), 32, True)
+            label("Belajar • Berbagi • Berkarya", 144, 10, (255, 209, 102))
+            tombol("🌐  prihantowhy.blogspot.com", 186, "https://prihantowhy.blogspot.com")
+            tombol("▶  YouTube: prihantowhy", 228, "https://www.youtube.com/@prihantowhy")
+            dlg.ShowDialog(form)
+            dlg.Dispose()
+
+        if form.InvokeRequired:
+            form.BeginInvoke(WinForms.MethodInvoker(_show))
+        else:
+            _show()
+
     window.expose(fullscreen, mini)
 
     menu = [
@@ -1134,6 +1187,12 @@ def main() -> None:
                 MenuSeparator(),
                 MenuAction("Buka folder video", partial(open_downloads, DOWNLOAD_DIR_VIDEO)),
                 MenuAction("Buka folder audio", partial(open_downloads, DOWNLOAD_DIR_AUDIO)),
+            ],
+        ),
+        Menu(
+            "Tentang",
+            [
+                MenuAction("Tentang Pembuat", show_about),
             ],
         ),
     ]
